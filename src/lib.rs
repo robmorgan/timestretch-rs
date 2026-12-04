@@ -18,6 +18,8 @@
 //! rendering drives exactly the same adapter. Source frames, collected output,
 //! and acknowledged playback progress are distinct. See `examples/realtime_stream.rs`.
 #![forbid(unsafe_code)]
+mod anchored;
+pub use anchored::stretch_anchored;
 pub mod error;
 mod render;
 mod session;
