@@ -110,26 +110,33 @@ where
     ///
     /// Returns the number of items popped.
     pub fn pop_slice(&mut self, output: &mut [T]) -> usize {
-        if output.is_empty() || self.capacity() == 0 || self.len == 0 {
+        let count = self.peek_slice(0, output);
+        self.discard(count);
+        count
+    }
+
+    /// Read without consuming, starting `offset` elements from the front.
+    pub fn peek_slice(&self, offset: usize, output: &mut [T]) -> usize {
+        let count = output.len().min(self.len.saturating_sub(offset));
+        if count == 0 {
             return 0;
         }
-        let to_pop = output.len().min(self.len);
-        let first = to_pop.min(self.capacity() - self.head);
-        output[..first].copy_from_slice(&self.data[self.head..self.head + first]);
-        self.head = (self.head + first) % self.capacity();
+        let start = (self.head + offset) % self.capacity();
+        let first = count.min(self.capacity() - start);
+        output[..first].copy_from_slice(&self.data[start..start + first]);
+        output[first..count].copy_from_slice(&self.data[..count - first]);
+        count
+    }
 
-        let second = to_pop - first;
-        if second > 0 {
-            output[first..first + second].copy_from_slice(&self.data[..second]);
-            self.head = second;
+    /// Release a previously inspected prefix.
+    pub fn discard(&mut self, count: usize) {
+        assert!(count <= self.len);
+        if count == self.len {
+            self.clear();
+        } else {
+            self.head = (self.head + count) % self.capacity();
+            self.len -= count;
         }
-
-        self.len -= to_pop;
-        if self.len == 0 {
-            self.head = 0;
-            self.tail = 0;
-        }
-        to_pop
     }
 }
 
@@ -153,6 +160,10 @@ mod tests {
         assert_eq!(rb.pop_slice(&mut out), 2);
         assert_eq!(out, [1, 2]);
         assert_eq!(rb.push_slice(&[4, 5, 6]), 3);
+        let mut peek = [0; 3];
+        assert_eq!(rb.peek_slice(1, &mut peek), 3);
+        assert_eq!(peek, [4, 5, 6]);
+        assert_eq!(rb.len(), 4);
         let mut out2 = [0; 4];
         assert_eq!(rb.pop_slice(&mut out2), 4);
         assert_eq!(out2, [3, 4, 5, 6]);

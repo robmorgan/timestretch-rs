@@ -108,7 +108,7 @@ impl PreparedSession {
             pending: RingBuffer::with_capacity(max_inflight * channels),
             pending_positions: RingBuffer::with_capacity(max_inflight),
             ledger: RingBuffer::with_capacity(max_inflight),
-            commands: Vec::with_capacity(max_commands),
+            commands: VecDeque::with_capacity(max_commands),
             applied_events: VecDeque::with_capacity(max_commands),
             spans: Vec::with_capacity(256),
             applied: AppliedParameters {
@@ -123,8 +123,7 @@ impl PreparedSession {
             transport: Transport::Playing,
             source_cursor: 0,
             feed_origin: 0,
-            supplied_logical: 0,
-            source_end: None,
+            preroll_input_frames: 0,
             loop_region: None,
             input_ended: false,
             started: false,
@@ -144,7 +143,6 @@ impl PreparedSession {
             fault: None,
             counters: SessionCounters::default(),
         };
-        session.source_end = session.config.source_frames;
         session.apply_parameters(session.config.parameters, 0, 0)?;
         Ok(Self { session })
     }
@@ -176,7 +174,7 @@ pub struct StreamSession {
     pending: RingBuffer<f32>,
     pending_positions: RingBuffer<f64>,
     ledger: RingBuffer<f64>,
-    commands: Vec<Scheduled>,
+    commands: VecDeque<Scheduled>,
     applied_events: VecDeque<AppliedParameters>,
     spans: Vec<Span>,
     applied: AppliedParameters,
@@ -184,8 +182,7 @@ pub struct StreamSession {
     transport: Transport,
     source_cursor: u64,
     feed_origin: u64,
-    supplied_logical: u64,
-    source_end: Option<u64>,
+    preroll_input_frames: usize,
     loop_region: Option<(u64, u64)>,
     input_ended: bool,
     started: bool,
@@ -316,7 +313,10 @@ impl StreamSession {
         {
             return None;
         }
-        let limit = self.loop_region.map(|(_, end)| end).or(self.source_end);
+        let limit = self
+            .loop_region
+            .map(|(_, end)| end)
+            .or(self.config.source_frames);
         let frames = limit.map_or(SOURCE_CHUNK, |end| {
             SOURCE_CHUNK.min(end.saturating_sub(self.source_cursor) as usize)
         });
@@ -366,13 +366,12 @@ impl StreamSession {
             }
         }
         self.source_cursor += n as u64;
-        self.supplied_logical += n as u64;
         self.counters.supplied_frames += n as u64;
         if let Some((start, end)) = self.loop_region {
             if self.source_cursor == end {
                 self.source_cursor = start;
             }
-        } else if self.source_end == Some(self.source_cursor) {
+        } else if self.config.source_frames == Some(self.source_cursor) {
             self.input_ended = true;
         }
         Ok(n)
@@ -382,11 +381,14 @@ impl StreamSession {
         if self.loop_region.is_some() {
             return Err(SessionError::InvalidState);
         }
-        if self.source_end.is_some_and(|end| end != self.source_cursor) {
+        if self
+            .config
+            .source_frames
+            .is_some_and(|end| end != self.source_cursor)
+        {
             return Err(SessionError::InvalidState);
         }
-        self.source_end = Some(self.source_cursor);
-        self.config.source_frames = self.source_end;
+        self.config.source_frames = Some(self.source_cursor);
         self.input_ended = true;
         Ok(())
     }
@@ -421,6 +423,12 @@ impl StreamSession {
         id: u64,
         requested_at: u64,
     ) -> SessionResult<()> {
+        // Changing tempo partway through seek history also changes the DSP's
+        // buffered audio. Replay the retained native input before committing
+        // frame zero, keeping the epoch, host requests and control queue intact.
+        if self.preroll_input_frames > 0 && parameters != self.applied.requested {
+            self.reset_processing()?;
+        }
         let adjust = match parameters.constraint {
             RatioConstraint::PreservePitch => RatioAdjustment::Stretch,
             RatioConstraint::PreserveDuration => RatioAdjustment::Pitch,
@@ -448,6 +456,14 @@ impl StreamSession {
                 / self.applied.achieved_stretch;
         self.duration_anchor_source = source;
         self.duration_anchor_output = self.rendered;
+        if !self.started {
+            self.discard = self.core.initial_unused_frames();
+            self.seek_discard = ((source - self.feed_origin as f64)
+                * stretch as f64
+                * self.config.output_sample_rate as f64
+                / self.config.source_sample_rate as f64)
+                .floor() as u64;
+        }
         self.applied = AppliedParameters {
             requested: parameters,
             achieved_stretch: stretch as f64,
@@ -456,16 +472,13 @@ impl StreamSession {
             requested_at,
             applied_at: self.rendered,
         };
-        if !self.started {
-            self.discard = self.core.initial_unused_frames();
-        }
         Ok(())
     }
     fn target_frames(&self) -> Option<u64> {
         if self.loop_region.is_some() {
             return None;
         }
-        self.source_end.map(|end| {
+        self.config.source_frames.map(|end| {
             let remaining = (end as f64 - self.duration_anchor_source).max(0.0);
             self.duration_anchor_output
                 + (remaining
@@ -496,7 +509,8 @@ impl StreamSession {
         }
         Ok(())
     }
-    /// Runs at most `work_quota` stages. A stage is indivisible, not a time promise.
+    /// Runs at most `work_quota` stages. Each applied control consumes one stage.
+    /// Stage durations vary and do not guarantee a wall-clock deadline.
     pub fn advance(&mut self, work_quota: usize) -> ProcessReport {
         let mut done = 0;
         let result = self.advance_inner(work_quota, &mut done);
@@ -554,27 +568,27 @@ impl StreamSession {
                 return Ok(ProcessStatus::NeedOutput);
             }
             if !self.cycle_active {
-                while let Some(c) = self.commands.first().copied() {
-                    if c.at <= self.rendered {
-                        if self.applied_events.len() == self.config.max_commands {
-                            return Ok(ProcessStatus::NeedAcknowledgement);
-                        }
-                        self.apply_parameters(c.parameters, c.id, c.at)?;
-                        self.commands.remove(0);
-                        self.applied_events.push_back(self.applied);
-                    } else {
-                        break;
+                if let Some(&c) = self.commands.front().filter(|c| c.at <= self.rendered) {
+                    if self.applied_events.len() == self.config.max_commands {
+                        return Ok(ProcessStatus::NeedAcknowledgement);
                     }
+                    self.apply_parameters(c.parameters, c.id, c.at)?;
+                    self.commands.pop_front();
+                    self.applied_events.push_back(self.applied);
+                    *done += 1;
+                    continue;
                 }
                 let need = if self.started {
                     self.core.frames_needed(0)?
                 } else {
                     self.core.prefill_frames()
                 };
-                if self.source_end == Some(self.source_cursor) && self.loop_region.is_none() {
+                if self.config.source_frames == Some(self.source_cursor)
+                    && self.loop_region.is_none()
+                {
                     self.input_ended = true;
                 }
-                if self.input[0].len() < need {
+                if self.input[0].len() < self.preroll_input_frames + need {
                     if !self.input_ended {
                         return Ok(ProcessStatus::NeedSource);
                     }
@@ -585,8 +599,20 @@ impl StreamSession {
                 if need > self.native_input[0].len() {
                     return Err(SessionError::Capacity);
                 }
+                // During seek preroll, defer releasing the input prefix until
+                // the first retained output. No extra sample storage is needed.
+                let retain =
+                    self.rendered == 0 && self.duration_anchor_source > self.feed_origin as f64;
                 for c in 0..self.config.channels {
-                    self.input[c].pop_slice(&mut self.native_input[c][..need]);
+                    let dst = &mut self.native_input[c][..need];
+                    if retain {
+                        self.input[c].peek_slice(self.preroll_input_frames, dst);
+                    } else {
+                        self.input[c].pop_slice(dst);
+                    }
+                }
+                if retain {
+                    self.preroll_input_frames += need;
                 }
                 let input = [&self.native_input[0][..need], &self.native_input[1][..need]];
                 if !self.started {
@@ -658,11 +684,15 @@ impl StreamSession {
         };
         self.native_written += n as u64;
         let target = self.target_frames();
-        for i in 0..count {
-            if self.seek_discard > 0 {
-                self.seek_discard -= 1;
-                continue;
+        let preroll = self.seek_discard.min(count as u64) as usize;
+        self.seek_discard -= preroll as u64;
+        if preroll < count && self.preroll_input_frames > 0 {
+            for ring in &mut self.input {
+                ring.discard(self.preroll_input_frames);
             }
+            self.preroll_input_frames = 0;
+        }
+        for i in preroll..count {
             if target.is_some_and(|target| self.rendered >= target) {
                 self.rendered_done = true;
                 break;
@@ -707,7 +737,9 @@ impl StreamSession {
                 return start as f64 + (source - end as f64).rem_euclid((end - start) as f64);
             }
         }
-        self.source_end.map_or(source, |end| source.min(end as f64))
+        self.config
+            .source_frames
+            .map_or(source, |end| source.min(end as f64))
     }
     /// Collect audio without advancing playback position. Acknowledge actual consumption.
     pub fn read_output(&mut self, interleaved: &mut [f32]) -> SessionResult<OutputStamp> {
@@ -763,7 +795,7 @@ impl StreamSession {
             self.transport = Transport::Stopped;
         }
         if self.finished() && self.loop_region.is_none() {
-            if let Some(end) = self.source_end {
+            if let Some(end) = self.config.source_frames {
                 self.position = end as f64;
             }
         }
@@ -773,7 +805,7 @@ impl StreamSession {
         if self.config.source_access != SourceAccess::Seekable {
             return Err(SessionError::UnsupportedOperation);
         }
-        if self.source_end.is_some_and(|end| target > end) {
+        if self.config.source_frames.is_some_and(|end| target > end) {
             return Err(SessionError::InvalidParameter);
         }
         if self.loop_region.is_some_and(|(_, end)| target >= end) {
@@ -784,12 +816,23 @@ impl StreamSession {
         self.restart_at(origin, target)?;
         Ok(self.epoch)
     }
-    fn restart_at(&mut self, origin: u64, target: u64) -> SessionResult<()> {
+    fn reset_processing(&mut self) -> SessionResult<()> {
         self.core.restart()?;
-        if let Some(c) = &mut self.source_converter {
+        if let Some(c) = &mut self.output_converter {
             c.reset();
         }
-        if let Some(c) = &mut self.output_converter {
+        self.spans.clear();
+        self.preroll_input_frames = 0;
+        self.started = false;
+        self.steps_left = 0;
+        self.cycle_active = false;
+        self.native_written = 0;
+        self.last_native_source = 0.0;
+        Ok(())
+    }
+    fn restart_at(&mut self, origin: u64, target: u64) -> SessionResult<()> {
+        self.reset_processing()?;
+        if let Some(c) = &mut self.source_converter {
             c.reset();
         }
         for r in &mut self.input {
@@ -800,7 +843,6 @@ impl StreamSession {
         self.ledger.clear();
         self.commands.clear();
         self.applied_events.clear();
-        self.spans.clear();
         self.epoch.0 = self
             .epoch
             .0
@@ -808,13 +850,7 @@ impl StreamSession {
             .ok_or(SessionError::InvalidState)?;
         self.source_cursor = origin;
         self.feed_origin = origin;
-        self.supplied_logical = 0;
         self.input_ended = false;
-        self.started = false;
-        self.steps_left = 0;
-        self.cycle_active = false;
-        self.native_written = 0;
-        self.last_native_source = 0.0;
         self.rendered = 0;
         self.collected = 0;
         self.consumed = 0;
@@ -824,18 +860,13 @@ impl StreamSession {
         self.rendered_done = false;
         self.fault = None;
         self.apply_parameters(self.applied.requested, 0, 0)?;
-        self.seek_discard = ((target - origin) as f64
-            * self.applied.achieved_stretch
-            * self.config.output_sample_rate as f64
-            / self.config.source_sample_rate as f64)
-            .floor() as u64;
         Ok(())
     }
     pub fn set_loop(&mut self, region: Option<(u64, u64)>) -> SessionResult<Epoch> {
         if self.config.source_access != SourceAccess::Seekable {
             return Err(SessionError::UnsupportedOperation);
         }
-        if region.is_some_and(|(a, b)| a >= b || self.source_end.is_some_and(|n| b > n)) {
+        if region.is_some_and(|(a, b)| a >= b || self.config.source_frames.is_some_and(|n| b > n)) {
             return Err(SessionError::InvalidParameter);
         }
         let target = self.position as u64;
@@ -845,7 +876,8 @@ impl StreamSession {
     pub fn loop_region(&self) -> Option<(u64, u64)> {
         self.loop_region
     }
-    /// Replace off the device thread. Returned storage must also be dropped off that thread.
+    /// Replace off the device thread, keeping the active source and its length.
+    /// Returned storage must also be dropped off that thread.
     pub fn replace_prepared(&mut self, prepared: PreparedSession) -> SessionResult<Self> {
         let mut next = prepared.activate();
         if (
@@ -862,7 +894,7 @@ impl StreamSession {
         }
         next.epoch = self.epoch;
         next.transport = self.transport;
-        next.source_end = self.source_end;
+        next.config.source_frames = self.config.source_frames;
         next.loop_region = self.loop_region;
         next.applied.requested = self.applied.requested;
         next.seek(self.position as u64)?;
