@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.17.1 (unreleased)
+
+### Fixed
+
+- Changing tempo at output frame zero after a seek now preserves cue alignment.
+  Previously, playback could repeat or skip audio around the target.
+- Prepared backend replacement keeps the active source length consistent
+  across configuration, source requests and EOF.
+- Each applied command now consumes one stage of `advance` and counts toward
+  `work_done`. Bursts can take multiple calls at the same output frame.
+
+### QA
+
+- Transport stress tests now verify sustained playback, loop wraps and EOF
+  drains. A separate benchmark measures queued control bursts.
+- Strict quality checks reject missing or duplicate measurements. Generate
+  the level fixture with `cargo run --example generate_test_audio` before QA.
+
 ## 0.17.0
 
 ### Added

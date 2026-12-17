@@ -51,6 +51,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release -p timestretch-desktop -p ab-tui
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      - run: cargo run --example generate_test_audio
+      - run: cargo test --release -p timestretch-qa quality::tests
       - run: cargo run --release -p timestretch-qa -- quality --strict
       - run: cargo run --release -p timestretch-qa -- callback-audit
       - uses: actions/setup-python@v5

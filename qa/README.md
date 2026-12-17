@@ -6,6 +6,7 @@ Rust and Python 3.11+. The desktop/QA audio dependencies require the platform SD
 fixtures and generates its audio signals locally.
 
 ```sh
+cargo run --example generate_test_audio
 cargo test --release --workspace --all-features
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo run --release -p timestretch-qa -- quality --strict
@@ -22,7 +23,21 @@ Stages are `fixtures`, `renders`, `micro`, `quality`, `core`, `session`, `audit`
 `playback`, `boundary`, `device`, `listening` and `report`. Existing directories
 pin their executable and source revision. Use a fresh directory after changes.
 Reports retain raw JSON, scalar CSV, source/binary hashes and an HTML overview.
-No missing measurements are counted as passes.
+The CLI and report require one passing measurement for each
+[quality metric](../tools/qa/quality_metrics.txt) per available backend.
+Run the generator above from the workspace root to create
+`test_audio/edm_mix.wav` for the level check.
+
+To reproduce the transport soak and measure the cost of applying queued
+controls, run the following commands. The soak checks delivered frames, applied
+commands, loop wraps and EOF drains every 5,000 randomized events. The timing
+probe reports the median first call and full burst for `advance(1)` over nine
+trials. These timings depend on local hardware and load.
+
+```sh
+cargo test --release -p timestretch --test session_soak -- --include-ignored --nocapture
+cargo test --release -p timestretch-qa control_bursts -- --ignored --nocapture
+```
 
 Checked-in native fixtures preserve independent component/scheduler expectations
 and numerical tolerances. Quality checks use one fixed portable evaluator.

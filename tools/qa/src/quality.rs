@@ -216,6 +216,43 @@ fn render_schedule(
     }
     Ok(output)
 }
+
+// Shared with the report reader so a partial result cannot pass strict QA.
+const METRICS: &str = include_str!("../quality_metrics.txt");
+
+fn backends() -> impl Iterator<Item = Backend> {
+    [Backend::Portable, Backend::Accelerate]
+        .into_iter()
+        .filter(|b| b.resolve().is_ok())
+}
+
+pub(super) fn passed(rows: &[Value]) -> bool {
+    !rows.is_empty()
+        && rows.len() == backends().count() * METRICS.lines().count()
+        && backends().all(|backend| {
+            let name = format!("{backend:?}");
+            METRICS.lines().all(|metric| {
+                rows.iter().any(|r| {
+                    r["backend"] == name
+                        && r["metric"] == metric
+                        && r["pass"] == true
+                        && r["value"].is_number()
+                })
+            })
+        })
+}
+
+fn level_fixture(path: &str) -> Result<AudioBuffer> {
+    let audio = read_wav_file(path)?;
+    if audio.sample_rate != SAMPLE_RATE
+        || audio.channels.count() != 1
+        || audio.data.len() != 4 * SAMPLE_RATE as usize
+    {
+        return Err("expected four seconds of mono audio at 44100 Hz".into());
+    }
+    Ok(audio)
+}
+
 /// Same fixture definitions, evaluators and numerical bounds as the archived
 /// product dashboard. Failed retained gates remain failures; no normalizing or
 /// cross-correlation alignment is applied to make the new algorithm pass.
@@ -227,10 +264,8 @@ pub(super) fn run() -> Result<Value> {
     let middle = sine(660.0, SAMPLE_RATE as usize * 10, 0.5);
     let tau = std::f64::consts::TAU;
     let mut rows = Vec::new();
-    for backend in [Backend::Portable, Backend::Accelerate] {
-        if backend.resolve().is_err() {
-            continue;
-        }
+    let fixture = level_fixture("test_audio/edm_mix.wav");
+    for backend in backends() {
         let mut add = |metric: &str, value: f64, bound: f64, higher: bool| {
             rows.push(json!({"backend":format!("{backend:?}"),"metric":metric,
             "value":value,"bound":bound,"higher_is_better":higher,"pass":value.is_finite()&&if higher{value>=bound}else{value<=bound},
@@ -310,8 +345,8 @@ pub(super) fn run() -> Result<Value> {
             1.3,
             false,
         );
-        if let Ok(audio) = read_wav_file("test_audio/edm_mix.wav") {
-            add(
+        match &fixture {
+            Ok(audio) => add(
                 "level_db_steady106",
                 level_db(
                     &render_schedule(backend, &audio.data, &|_| 1.06)?,
@@ -320,8 +355,42 @@ pub(super) fn run() -> Result<Value> {
                 .abs(),
                 0.5,
                 false,
-            );
+            ),
+            Err(error) => rows.push(json!({
+                "backend": format!("{backend:?}"), "metric":"level_db_steady106",
+                "value":null, "bound":0.5, "higher_is_better":false, "pass":false,
+                "error":format!("test_audio/edm_mix.wav: {error}. Run cargo run --example generate_test_audio"),
+            })),
         }
     }
-    Ok(json!(rows))
+    Ok(Value::Array(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_quality_requires_one_measurement_per_metric_and_backend() {
+        let mut rows = Vec::new();
+        for backend in backends() {
+            for metric in METRICS.lines() {
+                rows.push(json!({"backend":format!("{backend:?}"),"metric":metric,"value":0.0,"pass":true}));
+            }
+        }
+        assert!(passed(&rows));
+        let mut last = rows.pop().unwrap();
+        assert!(!passed(&rows));
+        rows.push(rows[0].clone());
+        assert!(!passed(&rows));
+        last["value"] = Value::Null;
+        *rows.last_mut().unwrap() = last;
+        assert!(!passed(&rows));
+    }
+
+    #[test]
+    fn missing_and_invalid_level_fixtures_are_errors() {
+        assert!(level_fixture("missing/edm_mix.wav").is_err());
+        assert!(level_fixture("Cargo.toml").is_err());
+    }
 }

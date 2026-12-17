@@ -106,9 +106,9 @@ fn main() -> Result<()> {
     println!("{v}");
     if a.first().is_some_and(|s| s == "quality")
         && a.iter().any(|s| s == "--strict")
-        && v.as_array().unwrap().iter().any(|r| r["pass"] != true)
+        && !quality::passed(v.as_array().unwrap())
     {
-        return Err("retained quality gates failed".into());
+        return Err("retained quality gates incomplete or failed".into());
     }
     Ok(())
 }
