@@ -12,6 +12,9 @@ spawns a thread, sleeps, obtains audio from a callback or accesses a device.
    fragments are supported. A stale epoch/start or invalid geometry is rejected
    before input is consumed. Source positions may wrap at a continuous loop.
 3. `advance(quota)` runs bounded stages until the quota or a dependency stops it.
+   Each applied command costs one stage in `work_done`. A burst can span several
+   calls at the same output boundary. Commands with the same target frame
+   apply in submission order before processing resumes.
    `NeedSource` requires input; `NeedOutput` requires collecting/acknowledging
    output; `NeedAcknowledgement` requires reading control events. `Priming`,
    `Progress`, `Paused`, `Rendered`, `Finished` and `Fault` are distinct.
@@ -40,6 +43,9 @@ spawns a thread, sleeps, obtains audio from a callback or accesses a device.
    access, changes epoch, cancels superseded controls, invalidates queued media,
    computes history/origin, resets and primes while retaining pause state. Seek
    at EOF produces an empty remainder; successive seeks supersede earlier ones.
+   A change to the parameters at output frame zero can restart priming.
+   The session replays buffered seek history at the new achieved stretch
+   without changing the epoch or requesting the same input again.
    Hosts invalidate their old queue with an O(1) boundary handoff. Old input and
    receipts cannot enter the new epoch. Do not perform restart on a device thread.
 8. A loop region is half-open `[start,end)` and requires seekable input. Enabling
@@ -48,8 +54,10 @@ spawns a thread, sleeps, obtains audio from a callback or accesses a device.
    they do not reset the processor. A seek beyond an active loop end is rejected;
    disable the region before seeking outside it.
 9. Prepare backend replacements away from the callback. `replace_prepared`
-   preserves formats, consumed position, loop, selected parameters and transport,
-   advances the epoch and returns retired storage. Drop retired storage off the
+   preserves formats, consumed position, loop, selected parameters and transport.
+   The active source length, including an unknown length, overrides the
+   replacement's `source_frames` in both `config()` and source requests.
+   Replacement advances the epoch and returns retired storage. Drop it off the
    audio thread. The host supplies newly requested source and waits for its
    chosen reserve before resuming delivery. The library performs the media
    transaction; the desktop chooses worker wakeups and reserve.

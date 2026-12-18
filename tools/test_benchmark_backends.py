@@ -49,6 +49,31 @@ class Protocol(unittest.TestCase):
             for target in re.findall(r'href="([^"]+)"',(root/'index.html').read_text()):
                 self.assertTrue((root/target).exists(),target)
 
+    def test_quality_needs_every_metric_on_the_measured_platform(self):
+        from qualify import QUALITY_METRICS, quality_passed, summarize
+
+        self.assertIn('level_db_steady106', QUALITY_METRICS)
+        portable = [{'backend': 'Portable', 'metric': m, 'value': 0.0, 'pass': True}
+                    for m in QUALITY_METRICS]
+        full = portable + [dict(r, backend='Accelerate') for r in portable]
+        self.assertTrue(quality_passed(portable, 'Linux'))
+        self.assertTrue(quality_passed(full, 'macOS'))
+        self.assertFalse(quality_passed(portable, 'macOS'))
+        self.assertFalse(quality_passed(full[:-1] + full[:1], 'macOS'))
+        for invalid in [{'pass': False}, {'value': None}, {'value': float('nan')}]:
+            self.assertFalse(quality_passed([full[0] | invalid] + full[1:], 'macOS'))
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            measurements = root / 'measurements'
+            measurements.mkdir()
+            (root / 'environment.json').write_text(json.dumps({'platform': 'Linux'}))
+            (measurements / 'environment.json').write_text(json.dumps({'platform': 'macOS'}))
+            for rows in (full, portable, [r for r in full if r['metric'] != 'level_db_steady106']):
+                (measurements / 'quality.json').write_text(json.dumps(rows))
+                report = summarize(root, measurements=measurements)
+                self.assertEqual(report['local_gates']['retained_quality'], rows == full)
+
     def test_cached_render_rejects_modified_audio(self):
         from benchmark_backends import digest
         from render_corpus import render

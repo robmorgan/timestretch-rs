@@ -64,3 +64,43 @@ pub(super) fn run(a: &[String]) -> Result<Value> {
             "scope":"public StreamSession moved to host thread; unpaced processing, source supply and consumption receipts; allocation audit includes startup/seek; excludes device and worker wakeup"}))
     }).join().map_err(|_|"session worker panicked")?.map_err(Into::into)
 }
+
+/// Keep wall-clock timings diagnostic. Quota and ordering are tested separately.
+#[test]
+#[ignore = "local control-burst timings, run in release mode"]
+fn control_bursts() {
+    let mut s = PreparedSession::new(SessionConfig {
+        source_sample_rate: 48_000,
+        output_sample_rate: 48_000,
+        backend: Backend::Portable,
+        max_commands: 4096,
+        ..Default::default()
+    })
+    .unwrap()
+    .activate();
+    let parameters = [0.99, 1.01].map(|tempo| Parameters::keylock(TempoRate::new(tempo).unwrap()));
+    for count in [64, 256, 1024, 4096] {
+        let mut first = [0; 9];
+        let mut total = [0; 9];
+        for trial in 0..first.len() {
+            for id in 0..count {
+                s.schedule(id as u64, 0, parameters[id % 2]).unwrap();
+            }
+            let start = Instant::now();
+            let report = s.advance(1);
+            first[trial] = start.elapsed().as_nanos();
+            assert_eq!(report.work_done, 1);
+            for _ in 1..count {
+                assert_eq!(s.advance(1).work_done, 1);
+            }
+            total[trial] = start.elapsed().as_nanos();
+            assert_eq!(std::iter::from_fn(|| s.next_applied()).count(), count);
+        }
+        first.sort_unstable();
+        total.sort_unstable();
+        println!(
+            "{count} controls, median first call {} ns, median full burst {} ns",
+            first[4], total[4]
+        );
+    }
+}

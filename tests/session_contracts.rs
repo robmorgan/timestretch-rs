@@ -21,6 +21,29 @@ fn config(rate: u32, frames: usize) -> SessionConfig {
         ..Default::default()
     }
 }
+fn advance_with_source(
+    session: &mut StreamSession,
+    input: &[f32],
+    quota: usize,
+    input_chunk: usize,
+) {
+    let channels = session.config().channels;
+    let report = session.advance(quota);
+    assert_ne!(report.status, ProcessStatus::Fault, "{:?}", session.fault());
+    if report.status == ProcessStatus::NeedSource {
+        let request = session
+            .source_request()
+            .expect("source demand must be satisfiable");
+        let start = request.start_frame as usize * channels;
+        let end = (start + request.frames.min(input_chunk) * channels).min(input.len());
+        if start == end {
+            session.finish_input().unwrap();
+        } else {
+            session.supply(request, &input[start..end]).unwrap();
+        }
+    }
+}
+
 fn drive(
     session: &mut StreamSession,
     input: &[f32],
@@ -32,20 +55,7 @@ fn drive(
     let mut scratch = vec![0.0; block * channels];
     let mut result = Vec::new();
     for _ in 0..2_000_000 {
-        let report = session.advance(quota);
-        assert_ne!(report.status, ProcessStatus::Fault, "{:?}", session.fault());
-        if report.status == ProcessStatus::NeedSource {
-            let request = session
-                .source_request()
-                .expect("source demand must be satisfiable");
-            let start = request.start_frame as usize * channels;
-            let end = (start + request.frames.min(input_chunk) * channels).min(input.len());
-            if start == end {
-                session.finish_input().unwrap();
-            } else {
-                session.supply(request, &input[start..end]).unwrap();
-            }
-        }
+        advance_with_source(session, input, quota, input_chunk);
         let stamp = session.read_output(&mut scratch).unwrap();
         if stamp.frames > 0 {
             result.extend_from_slice(&scratch[..stamp.frames * channels]);
@@ -601,4 +611,111 @@ fn finite_overload_returns_a_fault_or_finite_audio() {
             }
         }
     }
+}
+
+#[test]
+fn seek_with_frame_zero_tempo_change_matches_preconfigured_tempo() {
+    let mut input = vec![0.0_f32; 96_000 * 2];
+    for frame in 24_000..24_500 {
+        let sample = 0.5 * (frame as f32 * 0.06).sin();
+        input[frame * 2..frame * 2 + 2].fill(sample);
+    }
+    for output_rate in [48_000, 44_100] {
+        for tempo in [0.5, 2.0] {
+            let params = Parameters::keylock(TempoRate::new(tempo).unwrap());
+            let run = |change_after: Option<u64>| {
+                let mut cfg = config(48_000, input.len() / 2);
+                cfg.output_sample_rate = output_rate;
+                if change_after.is_none() {
+                    cfg.parameters = params;
+                }
+                let mut s = PreparedSession::new(cfg).unwrap().activate();
+                s.seek(20_000).unwrap();
+                if let Some(frames) = change_after {
+                    // Change either before prefill or after processing part of
+                    // the history while the first retained frame is still pending.
+                    for _ in 0..10_000 {
+                        if s.counters().supplied_frames >= frames {
+                            break;
+                        }
+                        advance_with_source(&mut s, &input, 1, 2048);
+                    }
+                    assert_eq!(s.counters().supplied_frames, frames);
+                    assert_eq!(s.commit_horizon(), 0);
+                    s.schedule(1, 0, params).unwrap();
+                }
+                for _ in 0..10_000 {
+                    if s.output_ready() >= 128 {
+                        break;
+                    }
+                    advance_with_source(&mut s, &input, 1, 2048);
+                }
+                let mut first = [0.0; 256];
+                let stamp = s.read_output(&mut first).unwrap();
+                assert_eq!(stamp.frames, 128);
+                s.acknowledge(stamp.consumed(128).unwrap()).unwrap();
+                let position = s.position();
+                let rest = drive(&mut s, &input, 128, 32, 2048);
+                let onset = rest.chunks_exact(2).position(|frame| frame[0].abs() > 0.1);
+                (position, 128 + rest.len() / 2, onset)
+            };
+            let expected = run(None);
+            assert!(expected.2.is_some());
+            for frames in [0, 8192] {
+                assert_eq!(
+                    run(Some(frames)),
+                    expected,
+                    "tempo {tempo}, output rate {output_rate}, supplied {frames}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn replacement_keeps_the_active_source_length_through_eof() {
+    let input = signal(48_000, 0.25);
+    for active in [None, Some(12_000)] {
+        for prepared in [None, Some(1_024)] {
+            let mut cfg = config(48_000, 12_000);
+            cfg.source_frames = active;
+            let mut s = PreparedSession::new(cfg.clone()).unwrap().activate();
+            cfg.source_frames = prepared;
+            s.replace_prepared(PreparedSession::new(cfg).unwrap())
+                .unwrap();
+            assert_eq!(s.config().source_frames, active);
+            assert_eq!(s.source_request().unwrap().frames, 2048);
+            assert_eq!(drive(&mut s, &input, 256, 8, 1024).len(), input.len());
+            assert_eq!(s.config().source_frames, Some(12_000));
+            assert_eq!(s.position(), 12_000.0);
+            assert!(s.source_request().is_none());
+        }
+    }
+}
+
+#[test]
+fn controls_consume_quota_and_wait_for_acknowledgement_space() {
+    let mut cfg = config(48_000, 12_000);
+    cfg.max_commands = 3;
+    let mut s = PreparedSession::new(cfg).unwrap().activate();
+    for id in 1..=3 {
+        s.schedule(id, 0, Parameters::default()).unwrap();
+    }
+    assert_eq!(s.advance(0).work_done, 0);
+    assert!(s.next_applied().is_none());
+    assert_eq!(s.advance(1).work_done, 1);
+    assert_eq!(s.applied_parameters().command_id, 1);
+    s.schedule(4, 0, Parameters::default()).unwrap();
+    let blocked = s.advance(8);
+    assert_eq!(blocked.status, ProcessStatus::NeedAcknowledgement);
+    assert_eq!(blocked.work_done, 2);
+    assert_eq!(s.advance(1).work_done, 0);
+    assert_eq!(s.next_applied().unwrap().command_id, 1);
+    let advanced = s.advance(2);
+    assert_eq!(advanced.status, ProcessStatus::NeedSource);
+    assert_eq!(advanced.work_done, 1);
+    for id in 2..=4 {
+        assert_eq!(s.next_applied().unwrap().command_id, id);
+    }
+    assert!(s.next_applied().is_none());
 }

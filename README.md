@@ -160,6 +160,7 @@ See [migration](docs/MIGRATION_0_16.md), [desktop usage](desktop/README.md) and
 cargo test --release --workspace --all-features
 cargo test -p timestretch-desktop --release
 cargo clippy --workspace --all-features --all-targets -- -D warnings
+cargo run --example generate_test_audio
 python3 tools/qualify.py --output target/qualification-new
 ```
 

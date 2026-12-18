@@ -189,3 +189,82 @@ fn joint_ratio_boundary_commands_reuse_prepared_storage() {
         }
     }
 }
+
+#[test]
+fn control_bursts_reuse_storage_and_preserve_order_across_quotas() {
+    let mut s = PreparedSession::new(SessionConfig {
+        backend: Backend::Portable,
+        max_commands: 4096,
+        ..Default::default()
+    })
+    .unwrap()
+    .activate();
+    let parameters = [0.99, 1.01].map(|tempo| Parameters::keylock(TempoRate::new(tempo).unwrap()));
+    for quota in [1, 7, 32] {
+        begin();
+        for id in 0..4096 {
+            s.schedule(id, 0, parameters[id as usize % 2]).unwrap();
+        }
+        let mut received = 0;
+        while received < 4096 {
+            let report = s.advance(quota);
+            assert_eq!(report.work_done, quota.min(4096 - received));
+            for _ in 0..report.work_done {
+                let applied = s.next_applied().unwrap();
+                assert_eq!(applied.command_id, received as u64);
+                assert_eq!(applied.applied_at, 0);
+                assert_eq!(applied.requested, parameters[received % 2]);
+                received += 1;
+            }
+            assert!(s.next_applied().is_none());
+        }
+        assert_eq!(end(), (0, 0));
+    }
+}
+
+#[test]
+fn changing_tempo_during_seek_reuses_buffered_input() {
+    for backend in [Backend::Portable, Backend::Accelerate] {
+        if backend.resolve().is_err() {
+            continue;
+        }
+        let mut s = PreparedSession::new(SessionConfig {
+            backend,
+            source_sample_rate: 96_000,
+            output_sample_rate: 44_100,
+            source_access: SourceAccess::Seekable,
+            ..Default::default()
+        })
+        .unwrap()
+        .activate();
+        let samples = [0.1; 4096];
+        let epoch = s.seek(24_000).unwrap();
+        // Withhold the next source block until DSP has processed the prefix.
+        begin();
+        for _ in 0..6 {
+            let r = s.source_request().unwrap();
+            s.supply(r, &samples).unwrap();
+        }
+        assert_eq!(s.advance(4096).status, ProcessStatus::NeedSource);
+        assert_eq!(s.commit_horizon(), 0);
+        let request = s.source_request().unwrap();
+        s.schedule(1, 0, Parameters::keylock(TempoRate::MAX))
+            .unwrap();
+        assert_eq!(s.advance(1).work_done, 1);
+        assert_eq!(s.next_applied().unwrap().command_id, 1);
+        assert_eq!(s.epoch(), epoch);
+        assert_eq!(s.source_request(), Some(request));
+        for _ in 0..64 {
+            let report = s.advance(128);
+            assert_ne!(report.status, ProcessStatus::Fault);
+            if report.output_ready > 0 {
+                break;
+            }
+            if report.status == ProcessStatus::NeedSource {
+                s.supply(s.source_request().unwrap(), &samples).unwrap();
+            }
+        }
+        assert_eq!(end(), (0, 0));
+        assert!(s.output_ready() > 0);
+    }
+}

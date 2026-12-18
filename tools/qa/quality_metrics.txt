@@ -1,0 +1,15 @@
+cents_p95_ride8
+cents_p95_ride4
+cents_p95_steady106
+range_cents_p95_steady150
+range_cents_p95_steady070
+range_cents_p95_steady200
+range_cents_p95_ride_full
+sharpness_rate104
+sharpness_rate096
+range_sharpness_rate130
+range_sharpness_rate070
+hf_retention_db_108
+env_swing_db_cross11
+click_ratio_ride6
+level_db_steady106

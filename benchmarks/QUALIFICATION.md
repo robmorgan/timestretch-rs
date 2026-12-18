@@ -6,6 +6,7 @@ numerical providers. It does not require historical measurements or external
 proprietary implementations. See [commands and protocols](../qa/README.md).
 
 ```sh
+cargo run --example generate_test_audio
 python3 -B tools/qualify.py --output target/qualification-new --strict
 # Explicit physical-device qualification, muted:
 python3 -B tools/qualify.py --output target/device-new --device-seconds 15 --strict

@@ -7,7 +7,7 @@ machine for a baseline; record other workloads separately. This is CPU/queue
 qualification; physical-device soaks are recorded separately. No automated
 measurement constitutes a human listening verdict. Requires Python 3.11+.
 """
-import argparse,csv,hashlib,html,itertools,json,os,platform,random,shutil,statistics,subprocess,sys,time,tomllib
+import argparse,csv,hashlib,html,itertools,json,math,os,platform,random,shutil,statistics,subprocess,sys,time,tomllib
 from pathlib import Path
 from benchmark_backends import executable_name
 ROOT=Path(__file__).resolve().parents[1]
@@ -44,6 +44,26 @@ def playback(binary,out,quick):
 def load(out,name,default=None):
     path=out/name
     return json.loads(path.read_text()) if path.exists() else default
+
+QUALITY_METRICS = (ROOT / 'tools/qa/quality_metrics.txt').read_text().splitlines()
+
+
+def quality_passed(rows, measured_platform):
+    backends = ['Portable']
+    if measured_platform.lower().startswith(('darwin', 'macos')):
+        backends.append('Accelerate')
+    expected = set(itertools.product(backends, QUALITY_METRICS))
+    if not expected or len(rows) != len(expected):
+        return False
+    for row in rows:
+        key = (row.get('backend'), row.get('metric'))
+        value = row.get('value')
+        if (key not in expected or row.get('pass') is not True
+                or type(value) not in (int, float) or not math.isfinite(value)):
+            return False
+        expected.remove(key)
+    return not expected
+
 
 def failed_playback(r):
     return bool(r['underruns'] or r.get('queue_underruns_including_warmup') or r['deadline_misses'] or r['allocations'] or r.get('deallocations') or r.get('system_allocations') not in (None,0) or r['worker_error'] or r.get('worker_qos_error') or r.get('worker_scheduling_error') or r.get('callback_scheduling_error') or not r['finite'] or (r['p999_ns'] is not None and r['p999_ns']>0.5*r['budget_ns']))
@@ -145,7 +165,7 @@ def summarize(out, measurements=None, playback_results=None, device_results=None
         'host_timing_and_starvation':bool(required) and not any(failed_playback(r) for r in required),
         'selected_policy_stress':all(any(r['arm']==arm and r.get('stress') and r['callbacks']>=10000 for r in required) for arm in arms),
         'boundary_stress':complete_boundary_protocol(boundary,arms) and not any(failed_playback(r) for r in boundary),
-        'retained_quality':bool(quality) and all(r['pass'] for r in quality),
+        'retained_quality':quality_passed(quality, sources['processing']['environment'].get('platform',platform.system())),
         'callback_allocations':allocated(callback),'session_allocations':allocated(allocation)}
     device_gates={'full_device_protocol':complete_device_protocol(dev,arms),'device_timing_and_starvation':bool(dev) and not device_failed}
     core=load(measurements,'core/performance.json',[]);session=load(measurements,'session/performance.json',[])
@@ -170,7 +190,7 @@ def summarize(out, measurements=None, playback_results=None, device_results=None
             w=csv.DictWriter(f,keys);w.writeheader();w.writerows(data)
         body+='<h2>'+esc(name)+'</h2><a href="'+name+'.csv">CSV</a>'
         # Full scalar fields remain in CSV; render the metrics most useful for review.
-        columns=[k for k in ['run_id','arm','backend','metric','value','bound','limit','pass','sample_rate','channels','callback','tempo','reserve_ms','median_ns','p95_ns','p99_ns','p999_ns','max_ns','deadline_misses','underruns','queue_underruns','allocations','worker_max_ns'] if k in keys]
+        columns=[k for k in ['run_id','arm','backend','metric','value','bound','limit','pass','error','sample_rate','channels','callback','tempo','reserve_ms','median_ns','p95_ns','p99_ns','p999_ns','max_ns','deadline_misses','underruns','queue_underruns','allocations','worker_max_ns'] if k in keys]
         body+='<table><tr>'+''.join('<th>'+esc(k)+'</th>' for k in columns)+'</tr>'+''.join('<tr>'+''.join('<td>'+esc(r.get(k,''))+'</td>' for k in columns)+'</tr>' for r in data)+'</table>'
     body+='<h2>Additional evidence</h2>'
     for folder,path,label in [(measurements,'fixtures.json','Fixture tests'),(measurements,'micro.json','FFT/math microbenchmarks'),(measurements,'renders/renders.json','Render hashes'),(audit_results,'callback-allocations.json','Callback audit'),(audit_results,'session-allocations.json','Session audit'),(listening_results,'listen.html','Concealed listening'),(listening_results,'audio-quality.csv','Listening measurements')]:
